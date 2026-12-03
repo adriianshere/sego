@@ -6,6 +6,7 @@
     <title>Operation: Breach Point — Oregon 5v5 Tactical Siege</title>
     <script src="https://cdn.tailwindcss.com"></script>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700;800;900&display=swap" rel="stylesheet">
     <style>
         * { box-sizing: border-box; user-select: none; }
@@ -1228,17 +1229,24 @@
             const statusText = document.getElementById('queue-status-text');
             if (banner) banner.classList.remove('hidden');
 
+            if (typeof window.joinPublicMatchmakingPeer === 'function') {
+                window.joinPublicMatchmakingPeer(state.playlist);
+            }
+
             let elapsed = 0;
             if (queueInterval) clearInterval(queueInterval);
             if (statusText) {
-                statusText.textContent = `SEARCHING FOR 5V5 ${state.playlist.toUpperCase()} LOBBY... (0:00)`;
+                statusText.textContent = `PEERJS MATCHMAKING: SEARCHING FOR REAL PLAYERS (${state.playlist.toUpperCase()})... (0:00)`;
             }
             queueInterval = setInterval(() => {
                 elapsed++;
+                const realCount = typeof window.getConnectedPeerCount === 'function' ? window.getConnectedPeerCount() : 0;
                 if (statusText) {
-                    statusText.textContent = `SEARCHING FOR 5V5 ${state.playlist.toUpperCase()} LOBBY... (0:0${elapsed})`;
+                    statusText.textContent = realCount > 0
+                        ? `MATCHED WITH ${realCount} REAL PLAYER(S) IN ${state.playlist.toUpperCase()}! LAUNCHING... (0:0${elapsed})`
+                        : `PEERJS MATCHMAKING: SEARCHING ${state.playlist.toUpperCase()} LOBBY... (${realCount + 1}/10 PLAYERS) (0:0${elapsed})`;
                 }
-                if (elapsed >= 2) {
+                if (elapsed >= 3) {
                     clearInterval(queueInterval);
                     queueInterval = null;
                     if (banner) banner.classList.add('hidden');
@@ -1252,13 +1260,16 @@
                         showPreMatchStage('stage-mapban');
                     }
                 }
-            }, 600);
+            }, 850);
         };
 
         window.cancelQueue = function() {
             if (queueInterval) {
                 clearInterval(queueInterval);
                 queueInterval = null;
+            }
+            if (typeof window.leaveMultiplayerPeers === 'function') {
+                window.leaveMultiplayerPeers();
             }
             const banner = document.getElementById('queue-banner');
             if (banner) banner.classList.add('hidden');
@@ -3492,6 +3503,14 @@
                 }
             }
 
+            // Check Real-Life Remote Multiplayer Players Hitboxes
+            if (typeof window.checkMultiplayerPlayerHit === 'function') {
+                if (window.checkMultiplayerPlayerHit(ray, wep)) {
+                    updateHUD();
+                    return;
+                }
+            }
+
             // Check Barricades & Gadgets
             for (const b of barricades) {
                 if (!b.broken && ray.intersectObject(b.group, true).length > 0) {
@@ -4059,6 +4078,7 @@
 
         // Main Animation Loop
         let lastTime = performance.now();
+        let mpSyncTimer = 0;
         function animate(now) {
             requestAnimationFrame(animate);
             const dt = Math.min(0.05, (now - lastTime) / 1000);
@@ -4066,6 +4086,13 @@
             stepPhysics(dt);
             if (typeof window.interpolateRemotePlayers === 'function') {
                 window.interpolateRemotePlayers(dt);
+            }
+            if (state.mpRoom && typeof window.pushMultiplayerState === 'function') {
+                mpSyncTimer += dt;
+                if (mpSyncTimer >= 0.08) {
+                    mpSyncTimer = 0;
+                    window.pushMultiplayerState(false);
+                }
             }
             renderer.render(scene, camera);
 
@@ -4078,47 +4105,280 @@
                 loadoutRenderer.render(loadoutScene, loadoutCamera);
             }
         }
+    </script>
 
-        // Multiplayer State & Loop Initialization
-        let db = null;
-        let currentUser = null;
+    <!-- PeerJS WebRTC P2P Multiplayer Engine (1v1 Private Rooms & Public Matchmaking Queues) -->
+    <script>
+        let peerInstance = null;
+        let myPeerId = '';
         let currentRoomCode = '';
-        let unsubscribeRoom = null;
-        const appId = typeof __app_id !== 'undefined' ? __app_id : 'siege-x-oregon';
+        const peerConnections = new Map();
         const remotePlayers = new Map();
+
+        window.getConnectedPeerCount = function() {
+            return peerConnections.size;
+        };
+
+        window.leaveMultiplayerPeers = function() {
+            peerConnections.forEach(conn => { try { conn.close(); } catch (e) {} });
+            peerConnections.clear();
+            remotePlayers.forEach(rp => scene.remove(rp.group));
+            remotePlayers.clear();
+            currentRoomCode = '';
+            state.mpRoom = '';
+        };
 
         window.interpolateRemotePlayers = function(dt) {
             remotePlayers.forEach(rp => {
                 if (!rp || !rp.group) return;
-                rp.group.position.lerp(rp.targetPos, Math.min(1, dt * 12));
-                rp.group.rotation.y = THREE.MathUtils.lerp(rp.group.rotation.y, rp.targetYaw, Math.min(1, dt * 12));
+                rp.group.position.lerp(rp.targetPos, Math.min(1, dt * 15));
+                rp.group.rotation.y = THREE.MathUtils.lerp(rp.group.rotation.y, rp.targetYaw, Math.min(1, dt * 15));
             });
         };
 
-        async function pushMultiplayerState() {
-            if (!db || !currentUser || !currentRoomCode) return;
-            try {
-                await setDoc(doc(db, 'artifacts', appId, 'public', 'data', `room_${currentRoomCode}`, currentUser.uid), {
-                    opName: state.selectedOpName || 'STRIKER',
-                    team: state.mpTeam || 'atk',
-                    hp: state.hp,
-                    x: state.pos.x,
-                    y: state.pos.y,
-                    z: state.pos.z,
-                    yaw: state.yaw,
-                    updatedAt: Date.now()
-                }, { merge: true });
-            } catch (e) {}
+        window.checkMultiplayerPlayerHit = function(ray, wep) {
+            if (remotePlayers.size === 0) return false;
+            for (const [pid, rp] of remotePlayers.entries()) {
+                if (!rp.group || !rp.group.visible || rp.isFriendly) continue;
+                const headHits = ray.intersectObject(rp.headMesh, true);
+                if (headHits.length > 0) {
+                    const dmg = 125;
+                    playTone(760, 'sine', 0.1, 0.24);
+                    addKillfeedNotification(`HEADSHOT ON ${rp.opName || 'RIVAL'} (-${dmg} HP)`, 'text-amber-300');
+                    sendToAllPeers({ type: 'hit', targetId: pid, damage: dmg, fromOp: state.selectedOpName || 'STRIKER' });
+                    return true;
+                }
+                const bodyHits = ray.intersectObject(rp.bodyMesh, true);
+                if (bodyHits.length > 0) {
+                    const dmg = Math.round((wep?.damage || 40) * (state.barrel === 'extended' ? 1.12 : 1.0));
+                    playTone(340, 'sine', 0.1, 0.22);
+                    addKillfeedNotification(`HIT ${rp.opName || 'RIVAL'} (-${dmg} HP)`, 'text-emerald-300');
+                    sendToAllPeers({ type: 'hit', targetId: pid, damage: dmg, fromOp: state.selectedOpName || 'STRIKER' });
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        function sendToAllPeers(msgObj) {
+            peerConnections.forEach(conn => {
+                if (conn && conn.open) {
+                    try { conn.send(msgObj); } catch (e) {}
+                }
+            });
         }
 
-        function initMultiplayer() {
-            const localUid = 'OP-' + Math.random().toString(36).substring(2, 8).toUpperCase();
+        window.pushMultiplayerState = function() {
+            if (peerConnections.size === 0) return;
+            sendToAllPeers({
+                type: 'sync',
+                opName: state.selectedOpName || 'STRIKER',
+                team: state.mpTeam || 'atk',
+                hp: state.hp,
+                started: state.started,
+                is1v1: state.is1v1Mode,
+                x: Number(state.pos.x.toFixed(3)),
+                y: Number(state.pos.y.toFixed(3)),
+                z: Number(state.pos.z.toFixed(3)),
+                yaw: Number(state.yaw.toFixed(3))
+            });
+        };
+
+        function updatePeerLobbyUI() {
+            const membersText = document.getElementById('mp-room-members-text');
+            const rosterEl = document.getElementById('mp-connected-roster');
+            const totalPlayers = peerConnections.size + 1;
+
+            if (membersText && currentRoomCode) {
+                membersText.textContent = totalPlayers >= 2
+                    ? `PEERJS ROOM [${currentRoomCode}] READY (${totalPlayers} REAL PLAYERS CONNECTED) • CLICK "START 1V1 MATCH"!`
+                    : `PEERJS ROOM [${currentRoomCode}] (1/2) • SHARE CODE "${currentRoomCode}" WITH YOUR FRIEND`;
+            }
+            if (rosterEl && currentRoomCode) {
+                const badges = [`<span class="px-2.5 py-1 rounded bg-amber-500/20 border border-amber-400/50 text-[10px] font-black text-amber-300">YOU (${state.mpTeam.toUpperCase()})</span>`];
+                remotePlayers.forEach((rp, pid) => {
+                    const cls = rp.data?.team === 'atk'
+                        ? 'bg-orange-500/20 border-orange-400/50 text-orange-200'
+                        : 'bg-sky-500/20 border-sky-400/50 text-sky-200';
+                    badges.push(`<span class="px-2.5 py-1 rounded border ${cls} text-[10px] font-extrabold">REAL PLAYER: ${rp.opName || 'OPERATOR'} (${(rp.data?.team || 'def').toUpperCase()})</span>`);
+                });
+                if (remotePlayers.size === 0) {
+                    badges.push(`<span class="px-2.5 py-1 rounded border border-dashed border-slate-700 text-[10px] font-bold text-slate-400">WAITING FOR FRIEND TO TYPE CODE: ${currentRoomCode}</span>`);
+                }
+                rosterEl.innerHTML = badges.join('');
+            }
+        }
+
+        function handleIncomingPeerData(peerId, data) {
+            if (!data || typeof data !== 'object') return;
+
+            if (data.type === 'peer_list' && Array.isArray(data.peers)) {
+                data.peers.forEach(otherId => {
+                    if (otherId && otherId !== myPeerId && !peerConnections.has(otherId) && peerInstance) {
+                        const meshConn = peerInstance.connect(otherId, { reliable: true });
+                        setupPeerConnection(meshConn);
+                    }
+                });
+                return;
+            }
+
+            if (data.type === 'hit' && data.targetId === myPeerId) {
+                if (state.started && state.phase !== 'ended') {
+                    state.hp = Math.max(0, state.hp - (data.damage || 35));
+                    playTone(165, 'sawtooth', 0.14, 0.25);
+                    const vig = document.getElementById('screen-vignette');
+                    if (vig) { vig.style.opacity = '1'; setTimeout(() => { vig.style.opacity = '0'; }, 180); }
+                    addKillfeedNotification(`SHOT BY ${data.fromOp || 'RIVAL'} (-${data.damage || 35} HP)`, 'text-rose-400');
+                    if (state.hp <= 0) {
+                        endRound(false, 'ELIMINATED BY REAL PLAYER', `Taken down by ${data.fromOp || 'Enemy Player'}.`);
+                    }
+                }
+                return;
+            }
+
+            if (data.type === 'sync') {
+                // Auto-balance sides in 1v1 or public matchmaking
+                const teamSel = document.getElementById('mp-team-select');
+                if (state.is1v1Mode && data.team === state.mpTeam && !state.started) {
+                    state.mpTeam = data.team === 'atk' ? 'def' : 'atk';
+                    if (teamSel) teamSel.value = state.mpTeam;
+                }
+
+                // Auto-start when rival launches 1v1
+                if (state.is1v1Mode && data.started && !state.started) {
+                    startMatch();
+                }
+
+                // Victory check in 1v1 if rival's HP hits 0
+                if (state.is1v1Mode && state.started && state.phase !== 'ended' && data.hp <= 0 && data.started) {
+                    endRound(true, '1V1 PEER DUEL VICTORY', `You eliminated ${data.opName || 'Rival Player'}!`);
+                }
+
+                let rp = remotePlayers.get(peerId);
+                const isFriendly = data.team === state.mpTeam;
+                const hpRatio = Math.max(0, Math.min(1, (data.hp || 100) / 110));
+
+                if (!rp || rp.opName !== data.opName || rp.isFriendly !== isFriendly) {
+                    if (rp) scene.remove(rp.group);
+                    const opMeta = ALL_OPERATORS.find(o => o.name === data.opName) || ALL_OPERATORS[0];
+                    const built = buildOperatorCharacterModel(opMeta, isFriendly);
+                    const tag = isFriendly
+                        ? createFriendlyNameplate(`${data.opName || 'ALLY'} [LIVE]`, hpRatio)
+                        : createNameplateSprite(`${data.opName || 'RIVAL'} [LIVE]`, 'REAL PLAYER', hpRatio);
+                    tag.position.y = 2.18;
+                    built.group.add(tag);
+                    built.group.position.set(data.x || 0, data.y || 0, data.z || 0);
+                    scene.add(built.group);
+                    rp = {
+                        group: built.group,
+                        headMesh: built.headMesh,
+                        bodyMesh: built.bodyMesh,
+                        tag,
+                        opName: data.opName,
+                        isFriendly,
+                        lastHp: data.hp,
+                        targetPos: new THREE.Vector3(data.x || 0, data.y || 0, data.z || 0),
+                        targetYaw: (data.yaw || 0) + Math.PI,
+                        data
+                    };
+                    remotePlayers.set(peerId, rp);
+                } else if (rp.lastHp !== data.hp) {
+                    rp.lastHp = data.hp;
+                    rp.group.remove(rp.tag);
+                    rp.tag = isFriendly
+                        ? createFriendlyNameplate(`${data.opName || 'ALLY'} [LIVE]`, hpRatio)
+                        : createNameplateSprite(`${data.opName || 'RIVAL'} [LIVE]`, 'REAL PLAYER', hpRatio);
+                    rp.tag.position.y = 2.18;
+                    rp.group.add(rp.tag);
+                }
+
+                rp.data = data;
+                rp.group.visible = (data.hp || 0) > 0;
+                rp.targetPos.set(data.x || 0, data.y || 0, data.z || 0);
+                rp.targetYaw = (data.yaw || 0) + Math.PI;
+                updatePeerLobbyUI();
+            }
+        }
+
+        function setupPeerConnection(conn) {
+            if (!conn) return;
+            conn.on('open', () => {
+                peerConnections.set(conn.peer, conn);
+                // Share known mesh peers so multi-player public matchmaking forms a full mesh
+                conn.send({ type: 'peer_list', peers: Array.from(peerConnections.keys()) });
+                window.pushMultiplayerState();
+                updatePeerLobbyUI();
+                addKillfeedNotification('REAL PLAYER CONNECTED VIA PEERJS!', 'text-emerald-300');
+            });
+            conn.on('data', data => handleIncomingPeerData(conn.peer, data));
+            conn.on('close', () => {
+                peerConnections.delete(conn.peer);
+                const rp = remotePlayers.get(conn.peer);
+                if (rp) scene.remove(rp.group);
+                remotePlayers.delete(conn.peer);
+                updatePeerLobbyUI();
+            });
+        }
+
+        function createPeerWithId(desiredId = null) {
+            return new Promise((resolve, reject) => {
+                if (typeof Peer === 'undefined') {
+                    reject(new Error('PeerJS library not loaded'));
+                    return;
+                }
+                const p = desiredId ? new Peer(desiredId, { debug: 0 }) : new Peer({ debug: 0 });
+                p.on('open', id => resolve({ peer: p, id }));
+                p.on('error', err => reject(err));
+            });
+        }
+
+        async function initMultiplayer() {
             const idDisplay = document.getElementById('mp-user-id-display');
-            if (idDisplay) idDisplay.textContent = localUid;
+            const statusPill = document.getElementById('mp-status-pill');
+            try {
+                const { peer, id } = await createPeerWithId();
+                peerInstance = peer;
+                myPeerId = id;
+                peerInstance.on('connection', conn => setupPeerConnection(conn));
+                if (idDisplay) idDisplay.textContent = id;
+                if (statusPill) statusPill.textContent = '● PEERJS P2P ONLINE';
+            } catch (err) {
+                if (idDisplay) idDisplay.textContent = 'P2P-OFFLINE';
+            }
             updateCurrencyUI();
             renderKeybindsUI();
             requestAnimationFrame(animate);
         }
+
+        // Public Matchmaking Queue via PeerJS Host/Client Mesh Discovery
+        window.joinPublicMatchmakingPeer = async function(playlist) {
+            window.leaveMultiplayerPeers();
+            const lobbyHostId = `siege-x-mm-${playlist}-lobby1`;
+            state.mpRoom = lobbyHostId;
+
+            try {
+                // Try claiming the public playlist lobby host ID first
+                const { peer, id } = await createPeerWithId(lobbyHostId);
+                if (peerInstance) { try { peerInstance.destroy(); } catch (e) {} }
+                peerInstance = peer;
+                myPeerId = id;
+                state.mpTeam = 'atk';
+                peerInstance.on('connection', conn => setupPeerConnection(conn));
+                const idDisplay = document.getElementById('mp-user-id-display');
+                if (idDisplay) idDisplay.textContent = id;
+            } catch (e) {
+                // Lobby host already exists! Connect directly to it and balance team
+                state.mpTeam = 'def';
+                if (!peerInstance || peerInstance.disconnected) {
+                    const created = await createPeerWithId();
+                    peerInstance = created.peer;
+                    myPeerId = created.id;
+                    peerInstance.on('connection', conn => setupPeerConnection(conn));
+                }
+                const conn = peerInstance.connect(lobbyHostId, { reliable: true });
+                setupPeerConnection(conn);
+            }
+        };
 
         window.copyMultiplayerCode = function() {
             const codeEl = document.getElementById('mp-active-code-display');
@@ -4136,13 +4396,13 @@
             }
         };
 
-        window.create1v1Room = function() {
+        window.create1v1Room = async function() {
             const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-            let code = 'R6-';
+            let code = '';
             for (let i = 0; i < 4; i++) code += chars[Math.floor(Math.random() * chars.length)];
             const input = document.getElementById('mp-room-input');
             if (input) input.value = code;
-            window.joinMultiplayerRoom(false, true);
+            await window.joinMultiplayerRoom(false, true);
         };
 
         window.joinMultiplayerRoom = async function(silent = false, isCreator = false) {
@@ -4150,160 +4410,72 @@
             const teamSel = document.getElementById('mp-team-select');
             const joinBtn = document.getElementById('mp-join-btn');
             const deployBtn = document.getElementById('mp-deploy-btn');
-            const membersText = document.getElementById('mp-room-members-text');
-            const rosterEl = document.getElementById('mp-connected-roster');
             const pill = document.getElementById('mp-status-pill');
             const codeBanner = document.getElementById('mp-code-banner');
             const codeDisplay = document.getElementById('mp-active-code-display');
 
-            let entered = (input?.value || '').trim().toUpperCase();
+            let entered = (input?.value || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
             if (!entered) {
                 const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-                entered = 'R6-';
                 for (let i = 0; i < 4; i++) entered += chars[Math.floor(Math.random() * chars.length)];
                 if (input) input.value = entered;
             }
 
+            window.leaveMultiplayerPeers();
             currentRoomCode = entered;
-            state.mpTeam = teamSel?.value || (isCreator ? 'atk' : 'def');
-            if (teamSel) teamSel.value = state.mpTeam;
             state.mpRoom = currentRoomCode;
             state.is1v1Mode = true;
+            state.mpTeam = teamSel?.value || (isCreator ? 'atk' : 'def');
+            if (teamSel) teamSel.value = state.mpTeam;
 
-            // Show the Room Code Banner prominently so the host can share it & the joiner sees it confirmed
             if (codeBanner) codeBanner.classList.remove('hidden');
             if (codeDisplay) codeDisplay.textContent = currentRoomCode;
-
             if (joinBtn) {
-                joinBtn.textContent = '✓ JOINED';
+                joinBtn.textContent = '✓ CONNECTED';
                 joinBtn.classList.remove('bg-sky-500', 'hover:bg-sky-400');
                 joinBtn.classList.add('bg-emerald-500', 'hover:bg-emerald-400');
             }
             if (deployBtn) deployBtn.classList.remove('hidden');
-            if (pill) pill.textContent = `● 1V1 ROOM: ${currentRoomCode}`;
-            if (membersText) {
-                membersText.textContent = `1V1 LOBBY [${currentRoomCode}] ACTIVE • GIVE THIS CODE TO YOUR FRIEND TO TYPE IN & JOIN!`;
-            }
-            if (rosterEl) {
-                rosterEl.innerHTML = `<span class="px-2.5 py-1 rounded bg-amber-500/20 border border-amber-400/50 text-[10px] font-black text-amber-300">PLAYER 1: YOU (${state.mpTeam.toUpperCase()}) • WAITING FOR RIVAL</span>`;
-            }
+            if (pill) pill.textContent = `● PEERJS 1V1: ${currentRoomCode}`;
 
-            if (!db || !currentUser) {
-                if (!silent) addKillfeedNotification(`1V1 ROOM [${currentRoomCode}] CREATED • SHARE CODE WITH FRIEND`, 'text-amber-300');
-                return;
-            }
+            const hostPeerId = `siege-x-1v1-${currentRoomCode}`;
 
-            if (unsubscribeRoom) unsubscribeRoom();
-            remotePlayers.forEach(rp => scene.remove(rp.group));
-            remotePlayers.clear();
-
-            await pushMultiplayerState(true);
-
-            const roomCol = collection(db, 'artifacts', appId, 'public', 'data', `room_${currentRoomCode}`);
-            unsubscribeRoom = onSnapshot(roomCol, (snapshot) => {
-                const activeIds = new Set();
-                let count = 0;
-                snapshot.forEach(docSnap => {
-                    const data = docSnap.data();
-                    if (!data || Date.now() - (data.updatedAt || 0) > 15000) return;
-                    count++;
-                    if (docSnap.id === currentUser.uid) return;
-                    activeIds.add(docSnap.id);
-
-                    // Incoming Damage Event targeted at us
-                    if (data.hitTargetUid === currentUser.uid && data.hitEventId && data.hitEventId !== state.lastProcessedHitId) {
-                        state.lastProcessedHitId = data.hitEventId;
-                        if (state.started && state.phase !== 'ended') {
-                            state.hp = Math.max(0, state.hp - (data.hitDamage || 35));
-                            playTone(165, 'sawtooth', 0.14, 0.25);
-                            const vig = document.getElementById('screen-vignette');
-                            if (vig) { vig.style.opacity = '1'; setTimeout(() => { vig.style.opacity = '0'; }, 180); }
-                            addKillfeedNotification(`HIT BY ${data.opName || 'PLAYER'} (-${data.hitDamage || 35} HP)`, 'text-rose-400');
-                            if (state.hp <= 0) {
-                                endRound(false, 'ELIMINATED BY PLAYER', `Taken down by ${data.opName || 'Enemy Operator'} in Room ${currentRoomCode}.`);
-                            }
-                        }
-                    }
-
-                    let rp = remotePlayers.get(docSnap.id);
-                    const isFriendly = data.team === state.mpTeam;
-                    const hpRatio = Math.max(0, Math.min(1, (data.hp || 100) / 110));
-                    if (!rp || rp.opName !== data.opName || rp.isFriendly !== isFriendly) {
-                        if (rp) scene.remove(rp.group);
-                        const opMeta = ALL_OPERATORS.find(o => o.name === data.opName) || ALL_OPERATORS[0];
-                        const built = buildOperatorCharacterModel(opMeta, isFriendly);
-                        const tag = isFriendly
-                            ? createFriendlyNameplate(`${data.opName || 'ALLY'} [${docSnap.id.slice(0, 5)}]`, hpRatio)
-                            : createNameplateSprite(`${data.opName || 'HOSTILE'} [${docSnap.id.slice(0, 5)}]`, 'PLAYER', hpRatio);
-                        tag.position.y = 2.18;
-                        built.group.add(tag);
-                        built.group.position.set(data.x || 0, data.y || 0, data.z || 0);
-                        scene.add(built.group);
-                        rp = {
-                            group: built.group,
-                            headMesh: built.headMesh,
-                            bodyMesh: built.bodyMesh,
-                            tag,
-                            uid: docSnap.id,
-                            opName: data.opName,
-                            isFriendly,
-                            lastHp: data.hp,
-                            targetPos: new THREE.Vector3(data.x || 0, data.y || 0, data.z || 0),
-                            targetYaw: (data.yaw || 0) + Math.PI,
-                            data
-                        };
-                        remotePlayers.set(docSnap.id, rp);
-                    } else if (rp.lastHp !== data.hp) {
-                        rp.lastHp = data.hp;
-                        rp.group.remove(rp.tag);
-                        rp.tag = isFriendly
-                            ? createFriendlyNameplate(`${data.opName || 'ALLY'} [${docSnap.id.slice(0, 5)}]`, hpRatio)
-                            : createNameplateSprite(`${data.opName || 'HOSTILE'} [${docSnap.id.slice(0, 5)}]`, 'PLAYER', hpRatio);
-                        rp.tag.position.y = 2.18;
-                        rp.group.add(rp.tag);
-                    }
-                    rp.data = data;
-                    rp.group.visible = (data.hp || 0) > 0;
-                    rp.targetPos.set(data.x || 0, data.y || 0, data.z || 0);
-                    rp.targetYaw = (data.yaw || 0) + Math.PI;
-                });
-
-                for (const [uid, rp] of remotePlayers.entries()) {
-                    if (!activeIds.has(uid)) {
-                        scene.remove(rp.group);
-                        remotePlayers.delete(uid);
+            if (isCreator) {
+                try {
+                    const { peer, id } = await createPeerWithId(hostPeerId);
+                    if (peerInstance) { try { peerInstance.destroy(); } catch (e) {} }
+                    peerInstance = peer;
+                    myPeerId = id;
+                    peerInstance.on('connection', conn => setupPeerConnection(conn));
+                    const idDisplay = document.getElementById('mp-user-id-display');
+                    if (idDisplay) idDisplay.textContent = id;
+                } catch (e) {
+                    // Room code already hosted, connect as challenger
+                    if (peerInstance) {
+                        const conn = peerInstance.connect(hostPeerId, { reliable: true });
+                        setupPeerConnection(conn);
                     }
                 }
-
-                if (membersText) {
-                    membersText.textContent = count >= 2
-                        ? `1V1 DUEL [${currentRoomCode}] READY (2/2 PLAYERS) • CLICK "START 1V1 MATCH"!`
-                        : `1V1 LOBBY [${currentRoomCode}] (1/2) • SHARE CODE "${currentRoomCode}" FOR FRIEND TO JOIN`;
+            } else {
+                if (!peerInstance || peerInstance.disconnected) {
+                    const created = await createPeerWithId();
+                    peerInstance = created.peer;
+                    myPeerId = created.id;
+                    peerInstance.on('connection', conn => setupPeerConnection(conn));
                 }
-                if (rosterEl) {
-                    const badges = [`<span class="px-2.5 py-1 rounded bg-amber-500/20 border border-amber-400/50 text-[10px] font-black text-amber-300">YOU (${state.mpTeam.toUpperCase()})</span>`];
-                    remotePlayers.forEach(rp => {
-                        const cls = rp.data.team === 'atk'
-                            ? 'bg-orange-500/20 border-orange-400/50 text-orange-200'
-                            : 'bg-sky-500/20 border-sky-400/50 text-sky-200';
-                        badges.push(`<span class="px-2.5 py-1 rounded border ${cls} text-[10px] font-extrabold">RIVAL: ${rp.data.opName || 'PLAYER'} (${(rp.data.team || 'def').toUpperCase()})</span>`);
-                    });
-                    if (remotePlayers.size === 0) {
-                        badges.push(`<span class="px-2.5 py-1 rounded border border-dashed border-slate-700 text-[10px] font-bold text-slate-400">WAITING FOR OPPONENT TO ENTER CODE: ${currentRoomCode}</span>`);
-                    }
-                    rosterEl.innerHTML = badges.join('');
-                }
-            }, () => {});
+                const conn = peerInstance.connect(hostPeerId, { reliable: true });
+                setupPeerConnection(conn);
+            }
 
+            updatePeerLobbyUI();
             if (!silent) {
-                addKillfeedNotification(`CONNECTED TO MULTIPLAYER ROOM: ${currentRoomCode}`, 'text-sky-300');
+                addKillfeedNotification(`PEERJS 1V1 ROOM [${currentRoomCode}] READY`, 'text-sky-300');
             }
         };
 
         window.addEventListener('beforeunload', () => {
-            if (db && currentUser) {
-                deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', `room_${currentRoomCode}`, currentUser.uid)).catch(() => {});
-            }
+            window.leaveMultiplayerPeers();
+            if (peerInstance) { try { peerInstance.destroy(); } catch (e) {} }
         });
 
         initMultiplayer();
